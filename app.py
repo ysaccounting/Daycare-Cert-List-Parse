@@ -569,7 +569,7 @@ def parse_page(pil_image):
             ]
         }]
     )
-    raw = message.content[0].text.strip()
+    raw = "".join(b.text for b in message.content if getattr(b, "type", "") == "text").strip()
     raw = re.sub(r'```[\w]*\n?|```', '', raw).strip()
     return json.loads(raw)
 
