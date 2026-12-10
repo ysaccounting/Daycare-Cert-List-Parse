@@ -15,7 +15,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 app = Flask(__name__)
-app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50MB — files are uploaded one per request
+app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024 * 10  # 500MB (multiple files)
 
 ALLOWED_EXTENSIONS = {'.pdf', '.jpg', '.jpeg', '.png'}
 
@@ -23,6 +23,9 @@ api_key = os.environ.get("ANTHROPIC_API_KEY")
 if not api_key:
     raise RuntimeError("ANTHROPIC_API_KEY environment variable is not set")
 client = anthropic.Anthropic(api_key=api_key)
+
+# Model can be changed in Railway Variables without a code change
+MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 
 # ── Inline HTML ────────────────────────────────────────────────────────────────
 
@@ -105,6 +108,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .editable:focus { background: #fffde7 !important; outline: none; }
   .hint { font-size: 0.8rem; color: #7a9ab8; margin-top: 0.4rem; }
 
+  /* Source badge in table */
   td.source-badge { font-size: 0.72rem; color: #7a9ab8; }
 </style>
 </head>
@@ -166,8 +170,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 <script>
 // ── State ──────────────────────────────────────────────────────────────────
-let fileQueue = [];
-let parsedData = null;
+let fileQueue = [];       // [{file, id, status}]
+let parsedData = null;    // merged result across all files
 let isRunning  = false;
 
 const uploadZone   = document.getElementById('upload-zone');
@@ -191,7 +195,7 @@ function isAllowed(name) { return ALLOWED.some(e => name.toLowerCase().endsWith(
 function addFiles(files) {
   for (const file of files) {
     if (!isAllowed(file.name)) continue;
-    if (fileQueue.some(f => f.file.name === file.name && f.file.size === file.size)) continue;
+    if (fileQueue.some(f => f.file.name === file.name && f.file.size === file.size)) continue; // dedupe
     fileQueue.push({ file, id: crypto.randomUUID(), status: 'pending' });
   }
   renderQueue();
@@ -267,6 +271,7 @@ async function processFile(entry, fileIndex, totalFiles) {
   const { file, id } = entry;
   setFileStatus(id, 'processing');
 
+  // Upload
   const form = new FormData();
   form.append('file', file);
   let jobId;
@@ -281,10 +286,12 @@ async function processFile(entry, fileIndex, totalFiles) {
     return null;
   }
 
+  // Stream progress
   return new Promise(resolve => {
     const evtSource = new EventSource('/progress/' + jobId);
     evtSource.addEventListener('progress', e => {
       const d = JSON.parse(e.data);
+      // Overall progress = file progress within total files
       const filePct   = d.pct;
       const globalPct = Math.round(((fileIndex / totalFiles) + (filePct / 100 / totalFiles)) * 100);
       progressBar.style.width = globalPct + '%';
@@ -300,7 +307,8 @@ async function processFile(entry, fileIndex, totalFiles) {
         resolve(null);
       } else {
         setFileStatus(id, 'done');
-        addLog(`\u2705 ${file.name}: ${d.count} rows extracted`);
+        addLog(`\u2705 ${file.name}: ${d.count} children extracted`);
+        // Tag each child with source filename
         (d.children || []).forEach(c => c._source = file.name);
         resolve(d);
       }
@@ -327,8 +335,12 @@ parseBtn.addEventListener('click', async () => {
   progressBar.style.width = '2%';
   progressText.textContent = 'Starting\u2026';
 
+  // Mark all pending
+  fileQueue.forEach(f => { if (f.status === 'pending') f.status = 'pending'; });
+
   const results = [];
-  const pendingFiles = fileQueue.filter(f => f.status !== 'done');
+  const pendingFiles = fileQueue.filter(f => f.status !== 'done'); // allow re-run of failed
+  // reset failed/pending
   pendingFiles.forEach(f => { f.status = 'pending'; });
   renderQueue();
 
@@ -349,9 +361,10 @@ parseBtn.addEventListener('click', async () => {
     return;
   }
 
+  // Merge all results
   const merged = mergeResults(results);
   parsedData = merged;
-  progressText.textContent = `Done \u2014 ${merged.children.length} rows from ${results.length} file(s).`;
+  progressText.textContent = `Done \u2014 ${merged.children.length} children from ${results.length} file(s).`;
   renderResults(merged);
   resultsSection.style.display = 'block';
   parseBtn.disabled = false;
@@ -360,6 +373,7 @@ parseBtn.addEventListener('click', async () => {
 
 // ── Merge results from multiple files ─────────────────────────────────────
 function mergeResults(results) {
+  // Provider info from first successful result
   const provider = results[0]?.provider || {};
   const summary  = results[results.length - 1]?.summary || {};
   const children = results.flatMap(r => r.children || []);
@@ -367,13 +381,10 @@ function mergeResults(results) {
 }
 
 // ── Render ─────────────────────────────────────────────────────────────────
-// Payment: if adj_days filled use adj_days, else use elig_days. attd_days not used.
 function calcPayment(rate, copay, elig, attd, adj) {
   rate  = parseFloat(rate)  || 0;
   copay = parseFloat(copay) || 0;
-  const days = (adj !== null && adj !== '' && adj !== undefined)
-    ? parseFloat(adj)
-    : (parseFloat(elig) || 0);
+  const days = (adj !== null && adj !== '' && adj !== undefined) ? parseFloat(adj) : (parseFloat(elig) || 0);
   return (rate * days - copay).toFixed(2);
 }
 
@@ -391,11 +402,11 @@ function renderResults(data) {
   const totalAttd = children.reduce((s,c) => s + (parseInt(c.attd_days)||0), 0);
   const totalPay  = children.reduce((s,c) => s + parseFloat(calcPayment(c.rate,c.copay,c.elig_days,c.attd_days,c.adj_days)), 0);
   document.getElementById('metrics').innerHTML = `
-    <div class="metric"><div class="metric-value">${children.length}</div><div class="metric-label">Rows</div></div>
+    <div class="metric"><div class="metric-value">${children.length}</div><div class="metric-label">Children</div></div>
     <div class="metric"><div class="metric-value">${totalAttd}</div><div class="metric-label">Attended Days</div></div>
     <div class="metric"><div class="metric-value">$${totalPay.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})}</div><div class="metric-label">Total Payment</div></div>`;
 
-  document.getElementById('children-title').textContent = `Records (${children.length} rows)`;
+  document.getElementById('children-title').textContent = `Children (${children.length} records)`;
 
   const tbody = document.getElementById('table-body');
   tbody.innerHTML = '';
@@ -505,68 +516,26 @@ Return this exact structure:
 FORM LAYOUT — each child record block looks like this:
   12345 67890 12345          <- CHILD CARE CASE NO. (digits only, ignore this)
   IVR CASE#:3-200-123456    <- IVR line (ignore this)
-  FIRSTNAME LASTNAME         <- CLIENT'S NAME — this is the PARENT
+  FIRSTNAME LASTNAME         <- CLIENT'S NAME — this is the PARENT. Use ONLY this name for parent_client.
     CHILD NAME               <- CHILD'S NAME — this is the child
     MM/DD/YYYY               <- child date of birth
-    46.00  F  1.00  ...      <- rate rows (F, P, S)
+    46.00  F  1.00  ...      <- rate rows
 
-PARENT vs CHILD NAME — read carefully:
-- The form has TWO columns of names on the LEFT side:
-    Left column header:  "CHILD CARE CASE NO. / CLIENT'S NAME"
-    Right column header: "CHILD'S NAME / DATE OF BIRTH"
-- parent_client: found in the LEFT column, on the line BELOW "IVR CASE#:...".
-  It is always an ALL-CAPS adult name hugging the LEFT MARGIN of the page.
-  Example block:
-    13698 53045 60008        <- case number, ignore
-    IVR CASE#:3-200-113033  <- IVR line, ignore
-    DAVONTE BARNES           <- THIS is parent_client
-- child_name: found in the RIGHT/CENTER column, aligned with the child's date of birth.
-  It appears to the RIGHT of the case number block, in the "CHILD'S NAME" column.
-  Example: "SHILOH BARNES" appearing next to "8/02/2025" is the child.
-- NEVER swap these — the parent is always on the left with the case number, the child is on the right.
-- NEVER output column header text as data. The following are column headers, not names:
-  "CHILD'S NAME", "DATE OF BIRTH", "CHILD'S NAME DATE OF BIRTH",
-  "CLIENT'S NAME", "CHILD CARE CASE NO.", "RATE", "SCH AGE", "CO-PAY"
-  If you see any of these as a field value, you have read a header row — skip it entirely.
-
-COLUMN ORDER — count left to right on each rate row:
-  Col 1: RATE              (e.g. 54.00, 27.00, 23.00)
-  Col 2: TYPE              (F = full-day, P = part-day, S = school-age)
-  Col 3: PARENT CO-PAY     (printed dollar amount or blank)
-  Col 4: ADJUSTED CO-PAY   (printed dollar amount or blank)
-  Col 5: DAYS ELIG         → elig_days  (printed number, e.g. 22)
-  Col 6: ADJ ELIG          → adj_days   (handwritten — the FIRST blank/underline after DAYS ELIG)
-  Col 7: ATTD              → attd_days  (handwritten — the SECOND blank/underline, closest to right margin)
-  Col 8: CODE              (letter code, ignore)
-
-CRITICAL — reading handwritten day values:
-- Col 6 (ADJ ELIG) and Col 7 (ATTD) are two SEPARATE blank fields side by side.
-- The handwritten number closest to the RIGHT MARGIN of the page is ALWAYS attd_days (Col 7).
-- The handwritten number to the LEFT of that, between DAYS ELIG and ATTD, is adj_days (Col 6).
-- If there is only ONE handwritten number on the row and it is near the right margin → attd_days=N, adj_days=null
-- If there are TWO handwritten numbers → left one = adj_days, right one = attd_days
-- If both blanks are empty (just blank lines ——) → both are null
-- NEVER put the ATTD value (right margin) into adj_days
-- NEVER put the ADJ ELIG value (middle) into attd_days
-- A blank line (——) always means null, never zero
-
-RATE ROW RULES — one output record per filled row:
-- Each child has up to 3 rate rows: F (full-day), P (part-day), S (school-age).
-- A row is "filled" ONLY if it has BOTH a rate AND an actual number in the DAYS ELIG column (Col 5).
-- The presence of a printed rate (e.g. 34.00, 27.00, 23.00) alone does NOT make a row filled.
-- If a row has a rate but DAYS ELIG is blank (just a blank line ——) → skip that row entirely.
-- Only output a record for a row when elig_days is an actual number.
-- USUALLY only one row is filled → output ONE record for that child.
-- BUT if TWO OR MORE rows are filled (each has both a rate AND elig_days), output ONE RECORD PER FILLED ROW,
-  each with the same parent_client, child_name, and dob, but with that row's own rate, copay, elig_days, attd_days, and adj_days.
-- NEVER skip a filled row. NEVER merge two filled rows into one record.
-- rate: dollar amount from that specific row
-- copay: PARENT CO-PAY from that same row; use 0.0 if blank
-
-Other rules:
+Rules:
+- parent_client: the CLIENT'S NAME — the all-caps adult name that appears BELOW the IVR CASE# line.
+  NEVER put the case number (digits), the IVR CASE# string, or any number in parent_client.
+  Example: if you see "IVR CASE#:3-200-299684" then "KIYATA PERRY" — parent_client = "KIYATA PERRY"
+- child_name: the child's name, which appears indented or on the next line after the client name, with a DOB below it
 - is_data_page: false for blank pages, signature-only pages, or pages with no child records
 - provider: fill from header if visible; empty string if not present
-- children: only records with actual data (name + rate + elig_days). Skip column header rows.
+- children: only records with actual data (name + rate). Skip column header rows.
+- rate: use the rate from whichever row (F, P, or S) actually has elig_days filled in.
+  Each child has up to 3 rate rows: F (full-day), P (part-day), S (school-age).
+  Only ONE of these rows will have a number in the elig_days column — use THAT row's rate and copay.
+  Example: if F=46.00 has no elig_days but P=23.00 has elig_days=22, use rate=23.00.
+  Example: if S=23.00 has elig_days=21, use rate=23.00.
+  NEVER default to the F row rate if the elig_days appear on a different row.
+- copay: use the co-pay from the SAME row that has elig_days filled in; use 0.0 if blank
 - elig_days/attd_days/adj_days: integers or null. Never strings.
 - For children marked "no longer attends" (C code): adj_days = 0, attd_days = 0
 - summary: only fill on the final signature/summary page; leave null elsewhere
@@ -589,7 +558,7 @@ def get_pages(file_bytes, filename):
 def parse_page(pil_image):
     b64 = image_to_b64(pil_image)
     message = client.messages.create(
-        model="claude-sonnet-4-5",
+        model=MODEL,
         max_tokens=2000,
         system=SYSTEM_PROMPT,
         messages=[{
@@ -631,21 +600,7 @@ def run_job(job_id, file_bytes, filename):
                 if not provider_info.get(key) and p.get(key):
                     provider_info[key] = p[key]
 
-            # Filter out rows with no elig_days and any that contain header text
-            header_strings = {
-                "child's name", "date of birth", "child's name date of birth",
-                "client's name", "child care case no.", "rate", "sch age", "co-pay"
-            }
-            def is_valid(c):
-                if not c.get('child_name') or c.get('elig_days') is None:
-                    return False
-                if c.get('child_name', '').strip().lower() in header_strings:
-                    return False
-                if c.get('parent_client', '').strip().lower() in header_strings:
-                    return False
-                return True
-
-            kids = [c for c in (result.get('children') or []) if is_valid(c)]
+            kids = [c for c in (result.get('children') or []) if c.get('child_name')]
             all_children.extend(kids)
 
             s = result.get('summary') or {}
@@ -655,7 +610,7 @@ def run_job(job_id, file_bytes, filename):
 
             if kids:
                 push_event(job_id, 'progress', {'pct': pct, 'msg': f'Page {i+1} of {n}…',
-                    'detail': f'Page {i+1}: {len(kids)} rows (total: {len(all_children)})'})
+                    'detail': f'Page {i+1}: {len(kids)} children (total: {len(all_children)})'})
 
         push_event(job_id, 'done', {
             'provider': provider_info, 'children': all_children,
@@ -682,7 +637,7 @@ def build_excel(provider_info, children, summary):
     bdr  = Border(left=thin, right=thin, top=thin, bottom=thin)
     period = provider_info.get("period", "")
 
-    ws.merge_cells("A1:J1")
+    ws.merge_cells("A1:H1")
     ws["A1"] = f"Child Care Certificate Report – {period}"
     ws["A1"].font = Font(name="Arial", bold=True, size=14, color="FFFFFF")
     ws["A1"].fill = hf
@@ -700,58 +655,33 @@ def build_excel(provider_info, children, summary):
         ws[f"B{i}"] = val; ws[f"B{i}"].font = Font(name="Arial", size=10)
 
     hr = 8
-    # Columns: A=Parent, B=Child, C=Rate, D=Copay, E=Elig Days, F=Attd Days,
-    #          G=Adj Days, H=Payment, I=Paid (manual), J=Payment Notes (manual)
-    for c, h in enumerate(["Parent/Client", "Child's Name",
-                            "Rate ($)", "Co-Pay ($)", "Elig Days",
-                            "Attd Days", "Adj Days", "Payment ($)",
-                            "Paid", "Payment Notes"], 1):
+    for c, h in enumerate(["Parent/Client","Child's Name",
+                            "Rate ($)","Co-Pay ($)","Elig Days","Attd Days","Adj Days","Payment ($)"], 1):
         cell = ws.cell(hr, c, h)
         cell.font = Font(name="Arial", bold=True, color="FFFFFF", size=10)
         cell.fill = shf; cell.border = bdr
         cell.alignment = Alignment(horizontal="center", wrap_text=True)
-
     ws.row_dimensions[hr].height = 30
 
     for ri, child in enumerate(children, start=hr+1):
-        fill = af if ri % 2 == 0 else wf
+        fill = af if ri%2==0 else wf
         for ci, val in enumerate([
-            child.get("parent_client", ""),
-            child.get("child_name", ""),
-            child.get("rate"),
-            child.get("copay"),
-            child.get("elig_days"),
-            child.get("attd_days"),
-            child.get("adj_days"),
-        ], 1):
+            child.get("parent_client",""), child.get("child_name",""),
+            child.get("rate"), child.get("copay"),
+            child.get("elig_days"), child.get("attd_days"), child.get("adj_days")], 1):
             cell = ws.cell(ri, ci, val)
-            cell.font = Font(name="Arial", size=10)
-            cell.fill = fill
-            cell.border = bdr
-            cell.alignment = Alignment(horizontal="center")
-            if ci in (3, 4):
-                cell.number_format = '$#,##0.00'
-        # Column 8 (H): Payment — if Adj Days (G) filled use G, else use Elig Days (E)
-        pay = ws.cell(ri, 8)
+            cell.font = Font(name="Arial", size=10); cell.fill = fill
+            cell.border = bdr; cell.alignment = Alignment(horizontal="center")
+            if ci in (3,4): cell.number_format = '$#,##0.00'
+        pay = ws.cell(ri, 9)
         pay.value = f'=IF(G{ri}<>"",C{ri}*G{ri},C{ri}*E{ri})-D{ri}'
-        pay.font = Font(name="Arial", size=10)
-        pay.fill = fill
-        pay.border = bdr
-        pay.alignment = Alignment(horizontal="center")
+        pay.font = Font(name="Arial", size=10); pay.fill = fill
+        pay.border = bdr; pay.alignment = Alignment(horizontal="center")
         pay.number_format = '$#,##0.00'
 
-        # I = Paid, J = Payment Notes — intentionally blank, styled to match the table
-        for ci, align in ((9, "center"), (10, "left")):
-            blank = ws.cell(ri, ci)
-            blank.font = Font(name="Arial", size=10)
-            blank.fill = fill
-            blank.border = bdr
-            blank.alignment = Alignment(horizontal=align)
-
     tr = hr + len(children) + 1
-    for c in range(1, 9):
-        cell = ws.cell(tr, c)
-        cell.border = bdr
+    for c in range(1,9):
+        cell = ws.cell(tr, c); cell.border = bdr
         cell.fill = PatternFill("solid", start_color="BDD7EE")
         cell.font = Font(name="Arial", bold=True, size=10)
         cell.alignment = Alignment(horizontal="center")
@@ -760,43 +690,37 @@ def build_excel(provider_info, children, summary):
     ws.cell(tr, 5, f"=SUM(E{hr+1}:E{hr+len(children)})")
     ws.cell(tr, 6, f"=SUM(F{hr+1}:F{hr+len(children)})")
     ws.cell(tr, 8, f"=SUM(H{hr+1}:H{hr+len(children)})").number_format = '$#,##0.00'
-
-    for i, w in enumerate([24, 20, 11, 11, 10, 10, 10, 13, 10, 30], 1):
+    for i, w in enumerate([24,20,11,11,10,10,10,13],1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
     ws2 = wb.create_sheet("Attendance Summary")
     ws2.merge_cells("A1:D1")
     ws2["A1"] = f"Attendance Summary – {period}"
     ws2["A1"].font = Font(name="Arial", bold=True, size=13, color="FFFFFF")
-    ws2["A1"].fill = hf
-    ws2["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws2["A1"].fill = hf; ws2["A1"].alignment = Alignment(horizontal="center", vertical="center")
     ws2.row_dimensions[1].height = 26
     pct = f"{summary.get('attendance_pct','')}%" if summary.get('attendance_pct') else ""
     for r, (lbl, val) in enumerate([
-        ("Total Attended Days", summary.get("total_attended", "")),
-        ("Total Adjusted Eligible Days", summary.get("total_eligible", "")),
-        ("Attendance Percentage", pct),
-        ("", ""),
-        ("Signed By", summary.get("signed_by", "")),
-        ("Signature Date", summary.get("sig_date", "")),
+        ("Total Attended Days", summary.get("total_attended","")),
+        ("Total Adjusted Eligible Days", summary.get("total_eligible","")),
+        ("Attendance Percentage", pct), ("",""),
+        ("Signed By", summary.get("signed_by","")),
+        ("Signature Date", summary.get("sig_date","")),
     ], 2):
         ws2[f"A{r}"] = lbl; ws2[f"A{r}"].font = Font(name="Arial", bold=True, size=11)
         ws2[f"B{r}"] = val; ws2[f"B{r}"].font = Font(name="Arial", size=11)
-    ws2.column_dimensions["A"].width = 30
-    ws2.column_dimensions["B"].width = 20
+    ws2.column_dimensions["A"].width = 30; ws2.column_dimensions["B"].width = 20
 
-    buf = io.BytesIO()
-    wb.save(buf)
-    buf.seek(0)
+    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
     return buf
 
 def make_filename(provider_info):
-    raw_name = provider_info.get("name", "ChildCare")
-    raw_period = provider_info.get("period", "")
-    name_clean = re.sub(r'\b(DAYCARE|DAY CARE|LLC|INC|CORP|CENTER)\b', '', raw_name, flags=re.IGNORECASE).strip()
+    raw_name = provider_info.get("name","ChildCare")
+    raw_period = provider_info.get("period","")
+    name_clean = re.sub(r'\b(DAYCARE|DAY CARE|LLC|INC|CORP|CENTER)\b','',raw_name,flags=re.IGNORECASE).strip()
     name_clean = " ".join(name_clean.split()).title()
     parts = raw_period.split()
-    period_short = f"{parts[0][:3].title()} {parts[1]}" if len(parts) == 2 else raw_period.title()
+    period_short = f"{parts[0][:3].title()} {parts[1]}" if len(parts)==2 else raw_period.title()
     return f"{name_clean} {period_short} Certs.xlsx"
 
 # ── Routes ─────────────────────────────────────────────────────────────────────
@@ -858,9 +782,9 @@ def download():
         data = request.get_json()
         if not data:
             return jsonify({"error": "No JSON body"}), 400
-        buf = build_excel(data.get("provider", {}), data.get("children", []), data.get("summary", {}))
+        buf = build_excel(data.get("provider",{}), data.get("children",[]), data.get("summary",{}))
         return send_file(buf, as_attachment=True,
-                         download_name=make_filename(data.get("provider", {})),
+                         download_name=make_filename(data.get("provider",{})),
                          mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     except Exception as e:
         app.logger.error(traceback.format_exc())
